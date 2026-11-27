@@ -1,5 +1,6 @@
 #include "config/config.hpp"
 #include "d3d11_context_state.hpp"
+#include "util_env.hpp"
 #include "d3d11_fence.hpp"
 #include "d3d11_private.h"
 #include "d3d11_query.hpp"
@@ -9,6 +10,32 @@
 #include "dxmt_staging.hpp"
 
 namespace dxmt {
+// DXMT_QUERY_STATS=1 periodically logs how often each query type is polled and still pending.
+struct QueryStats {
+  uint64_t calls[8] = {};
+  uint64_t pending[8] = {};
+  uint64_t events_issued = 0;
+  uint64_t events_after_present = 0;
+  uint64_t total = 0;
+
+  void record(D3D11_QUERY type, bool is_pending) {
+    static const bool enabled = env::getEnvVar("DXMT_QUERY_STATS") == "1";
+    if (!enabled)
+      return;
+    unsigned t = (unsigned)type < 8 ? (unsigned)type : 7;
+    calls[t]++;
+    if (is_pending)
+      pending[t]++;
+    if (++total % 200000 == 0)
+      WARN(
+          "query stats: GetData calls/pending event=", calls[0], "/", pending[0], " occlusion=", calls[1], "/",
+          pending[1], " timestamp=", calls[2], "/", pending[2], " disjoint=", calls[3], "/", pending[3],
+          " predicate=", calls[5], "/", pending[5], " | events issued=", events_issued,
+          " right-after-present=", events_after_present
+      );
+  }
+};
+
 struct ContextInternalState {
   using device_mutex_t = d3d11_device_mutex;
   CommandQueue &cmd_queue;
@@ -377,8 +404,20 @@ public:
         promote_flush = true;
         ctx_state.has_dirty_op_since_last_event = false;
       } else {
-        static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(cmd_queue.GetCurrentEventSeqId());
+        auto event_id = cmd_queue.GetCurrentEventSeqId();
+        // An event issued right after Present with no work in between waits for the frame just
+        // submitted, which serializes CPU and GPU (e.g. UE's frame sync event). With
+        // DXMT_FRAME_EVENT_LAG=1 it waits for the previous frame instead.
+        static const bool frame_event_lag = env::getEnvVar("DXMT_FRAME_EVENT_LAG") == "1";
+        if (desc.Query == D3D11_QUERY_EVENT && event_id && event_id == cmd_queue.LastPresentEventSeqId()) {
+          query_stats_.events_after_present++;
+          if (frame_event_lag)
+            event_id = cmd_queue.PreviousPresentEventSeqId();
+        }
+        static_cast<MTLD3D11EventQuery *>(pAsync)->Issue(event_id);
       }
+      if (desc.Query == D3D11_QUERY_EVENT)
+        query_stats_.events_issued++;
       break;
     }
     case D3D11_QUERY_TIMESTAMP: {
@@ -488,6 +527,7 @@ public:
       cmd_queue.CurrentFrameStatistics().event_stall++;
       Flush();
     }
+    query_stats_.record(desc.Query, hr == S_FALSE);
     return hr;
   }
 
@@ -708,6 +748,7 @@ private:
   D3D11Multithread d3dmt_;
   bool ignore_map_flag_no_wait_;
   Com<MTLD3D11DeviceContextState, false> state_object_;
+  QueryStats query_stats_;
 };
 
 std::unique_ptr<MTLD3D11DeviceContextBase>
