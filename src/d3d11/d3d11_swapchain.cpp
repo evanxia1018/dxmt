@@ -24,7 +24,10 @@
 #include "dxmt_presenter.hpp"
 #include <atomic>
 #include <cfloat>
+#include <cstdio>
+#include <cstdlib>
 #include <format>
+#include <vector>
 
 /**
 Ref: https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_3/nf-dxgi1_3-idxgiswapchain2-setmaximumframelatency
@@ -740,6 +743,98 @@ public:
     return SyncFrameState();
   };
 
+  // DXMT_DUMP_FRAMES=<directory> saves every DXMT_DUMP_EVERY-th (default 300) presented frame
+  // as a BMP, so rendering can be checked without looking at the screen.
+  void
+  DumpFrameIfRequested() {
+    static const std::string dir = env::getEnvVar("DXMT_DUMP_FRAMES");
+    static const unsigned every = [] {
+      int n = atoi(env::getEnvVar("DXMT_DUMP_EVERY").c_str());
+      return n > 0 ? unsigned(n) : 300u;
+    }();
+    if (dir.empty())
+      return;
+    unsigned frame = dump_frame_count_++;
+    if (frame % every != 0)
+      return;
+
+    Com<ID3D11Texture2D> source;
+    if (FAILED(backbuffer_->QueryInterface(IID_PPV_ARGS(&source))))
+      return;
+    D3D11_TEXTURE2D_DESC desc;
+    source->GetDesc(&desc);
+    bool bgra = desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    bool rgba = desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM || desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    if (!bgra && !rgba) {
+      WARN("DXMT_DUMP_FRAMES: unsupported backbuffer format ", desc.Format);
+      return;
+    }
+
+    Com<ID3D11DeviceContext> context;
+    device_->GetImmediateContext(&context);
+    if (desc.SampleDesc.Count > 1) {
+      D3D11_TEXTURE2D_DESC resolved_desc = desc;
+      resolved_desc.SampleDesc = {1, 0};
+      resolved_desc.BindFlags = 0;
+      resolved_desc.MiscFlags = 0;
+      Com<ID3D11Texture2D> resolved;
+      if (FAILED(device_->CreateTexture2D(&resolved_desc, nullptr, &resolved)))
+        return;
+      context->ResolveSubresource(resolved.ptr(), 0, source.ptr(), 0, desc.Format);
+      source = resolved;
+    }
+    D3D11_TEXTURE2D_DESC staging_desc = desc;
+    staging_desc.MipLevels = 1;
+    staging_desc.ArraySize = 1;
+    staging_desc.SampleDesc = {1, 0};
+    staging_desc.Usage = D3D11_USAGE_STAGING;
+    staging_desc.BindFlags = 0;
+    staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    staging_desc.MiscFlags = 0;
+    Com<ID3D11Texture2D> staging;
+    if (FAILED(device_->CreateTexture2D(&staging_desc, nullptr, &staging)))
+      return;
+    context->CopySubresourceRegion(staging.ptr(), 0, 0, 0, 0, source.ptr(), 0, nullptr);
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    if (FAILED(context->Map(staging.ptr(), 0, D3D11_MAP_READ, 0, &mapped)))
+      return;
+
+    char path[1024];
+    snprintf(path, sizeof(path), "%s\\frame%06u.bmp", dir.c_str(), frame);
+    if (FILE *file = fopen(path, "wb")) {
+      uint32_t width = desc.Width, height = desc.Height;
+      uint32_t row = (width * 3 + 3) & ~3u;
+      uint8_t header[54] = {'B', 'M'};
+      auto put32 = [&](int offset, uint32_t value) {
+        for (int i = 0; i < 4; i++)
+          header[offset + i] = (value >> (8 * i)) & 0xff;
+      };
+      put32(2, 54 + row * height);
+      put32(10, 54);
+      put32(14, 40);
+      put32(18, width);
+      put32(22, height); // positive height: rows bottom-up
+      header[26] = 1;    // planes
+      header[28] = 24;   // bits per pixel
+      put32(34, row * height);
+      fwrite(header, 1, sizeof(header), file);
+      std::vector<uint8_t> line(row, 0);
+      for (uint32_t y = height; y-- > 0;) {
+        const uint8_t *pixel = (const uint8_t *)mapped.pData + (size_t)y * mapped.RowPitch;
+        for (uint32_t x = 0; x < width; x++, pixel += 4) {
+          line[x * 3 + 0] = pixel[bgra ? 0 : 2];
+          line[x * 3 + 1] = pixel[1];
+          line[x * 3 + 2] = pixel[bgra ? 2 : 0];
+        }
+        fwrite(line.data(), 1, row, file);
+      }
+      fclose(file);
+    } else {
+      WARN("DXMT_DUMP_FRAMES: cannot write ", path);
+    }
+    context->Unmap(staging.ptr(), 0);
+  }
+
   HRESULT
   STDMETHODCALLTYPE
   Present1(UINT SyncInterval, UINT PresentFlags,
@@ -762,6 +857,8 @@ public:
 
     if (should_exit_fs)
       SetFullscreenState(FALSE, nullptr);
+
+    DumpFrameIfRequested();
 
     std::unique_lock<d3d11_device_mutex> lock(device_->mutex);
 
@@ -1071,6 +1168,7 @@ private:
   WMT::Object native_view_;
   WMT::MetalLayer layer_weak_;
   ULONG presentation_count_;
+  unsigned dump_frame_count_ = 0;
   DXGI_SWAP_CHAIN_DESC1 desc_;
   DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen_desc_;
   D3D11_TEXTURE2D_DESC1 backbuffer_desc_;
