@@ -381,6 +381,19 @@ public:
     DXGI_MODE_DESC1 preferred_mode = *pDisplayMode;
     DXGI_MODE_DESC1 selected_mode = {};
 
+    // TVs also list 24/25/30 Hz cinema modes, and games that take the first mode of a
+    // resolution from the (ascending) mode list, like Crysis, end up there and run at a
+    // fraction of the desktop rate. With DXMT_KEEP_DESKTOP_REFRESH=1 a request below
+    // 50 Hz counts as unspecified, so the desktop refresh rate is used instead.
+    static const bool keep_desktop_refresh = env::getEnvVar("DXMT_KEEP_DESKTOP_REFRESH") == "1";
+    if (keep_desktop_refresh && preferred_mode.RefreshRate.Denominator &&
+        preferred_mode.RefreshRate.Numerator < 50ull * preferred_mode.RefreshRate.Denominator) {
+      Logger::info(str::format("DXGI: ignoring requested refresh rate ",
+                               preferred_mode.RefreshRate.Numerator / preferred_mode.RefreshRate.Denominator,
+                               " Hz, using the desktop rate"));
+      preferred_mode.RefreshRate = {0, 0};
+    }
+
     if (!(desc_.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH)) {
       preferred_mode.Width = 0;
       preferred_mode.Height = 0;
