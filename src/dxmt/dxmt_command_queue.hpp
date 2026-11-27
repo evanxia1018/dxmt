@@ -178,6 +178,8 @@ public:
   ArgumentEncodingContext argument_encoding_ctx;
   WMT::Reference<WMT::SharedEvent> event;
   std::uint64_t current_event_seq_id = 0;
+  // chunk event ids of the latest and the previous Present (for DXMT_FRAME_EVENT_LAG)
+  std::uint64_t present_event_seq_id_[2] = {0, 0};
   FrameStatisticsContainer statistics;
   ResourceInitializer initializer;
 
@@ -236,8 +238,20 @@ public:
     return statistics.at(frame_count);
   }
 
+  uint64_t
+  LastPresentEventSeqId() {
+    return present_event_seq_id_[0];
+  };
+
+  uint64_t
+  PreviousPresentEventSeqId() {
+    return present_event_seq_id_[1];
+  };
+
   void
   PresentBoundary() {
+    present_event_seq_id_[1] = present_event_seq_id_[0];
+    present_event_seq_id_[0] = current_event_seq_id;
     statistics.compute(frame_count);
     frame_count++;
     statistics.at(frame_count).reset();
