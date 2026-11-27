@@ -12,6 +12,7 @@
 #include <unordered_set>
 
 #include "com_guid.hpp"
+#include <iomanip>
 
 #include "../thread.hpp"
 #include "../log/log.hpp"

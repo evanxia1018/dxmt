@@ -26,7 +26,9 @@ dxmt_shaders = [
   'dxmt_command.metal'
 ]
 
-dxmt_shaders_ir = metalir_generator.process(dxmt_shaders)
+dxmt_shaders_ir = metalir_generator.process(dxmt_shaders,
+  extra_args: ['-std=metal3.1', '--target=air64-apple-macos14.0'],
+)
 
 dxmt_shaders_lib = metallib_generator.process(dxmt_shaders_ir)
 
